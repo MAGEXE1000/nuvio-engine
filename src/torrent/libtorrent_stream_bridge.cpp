@@ -401,6 +401,14 @@ struct LibtorrentStreamBridge::Impl {
         std::map<std::uint32_t, int> first_blocks;
     };
 
+    struct PieceAvailabilitySnapshot {
+        std::uint32_t num_pieces = 0;
+        std::uint32_t piece_length = 0;
+        std::uint32_t last_piece_size = 0;
+        bool is_seeding = false;
+        std::vector<std::uint8_t> have;
+    };
+
     struct EvictedPiece {
         std::uint32_t piece = 0;
         std::chrono::steady_clock::time_point evicted_at{};
@@ -527,7 +535,9 @@ struct LibtorrentStreamBridge::Impl {
         }
         next_progress_sample = {};
         last_ready_pieces.erase(id);
+        frontier_pieces.erase(id);
         revoked_torrents.erase(id);
+        refresh_piece_snapshot(id, handle);
         if (route.file_size > 0) {
             anchors.insert_or_assign(id, StreamAnchor{
                 route,
@@ -540,6 +550,150 @@ struct LibtorrentStreamBridge::Impl {
             route.stream_id,
             "http://127.0.0.1:" + std::to_string(server->port()) + route.target,
         };
+    }
+
+    static std::uint64_t snapshot_piece_bytes(
+        const PieceAvailabilitySnapshot& snapshot,
+        const std::uint64_t piece
+    ) {
+        if (piece + 1 < static_cast<std::uint64_t>(snapshot.num_pieces)) {
+            return static_cast<std::uint64_t>(snapshot.piece_length);
+        }
+        return static_cast<std::uint64_t>(snapshot.last_piece_size);
+    }
+
+    void update_piece_snapshot_from_status(
+        const std::string& id,
+        const lt::torrent_info& metadata,
+        const lt::torrent_status& status
+    ) {
+        const auto num_pieces = metadata.num_pieces();
+        const auto piece_length = metadata.piece_length();
+        if (num_pieces <= 0 || piece_length <= 0) {
+            return;
+        }
+        PieceAvailabilitySnapshot snapshot{};
+        snapshot.num_pieces = static_cast<std::uint32_t>(num_pieces);
+        snapshot.piece_length = static_cast<std::uint32_t>(piece_length);
+        const auto last_raw = metadata.piece_size(lt::piece_index_t(num_pieces - 1));
+        snapshot.last_piece_size = last_raw > 0 ? static_cast<std::uint32_t>(last_raw) : 0;
+        snapshot.is_seeding = status.is_seeding;
+        snapshot.have.assign(
+            static_cast<std::size_t>(num_pieces),
+            static_cast<std::uint8_t>(status.is_seeding ? 1 : 0)
+        );
+        if (!status.is_seeding) {
+            const auto limit = std::min<int>(num_pieces, status.pieces.size());
+            for (int piece = 0; piece < limit; ++piece) {
+                if (status.pieces[lt::piece_index_t(piece)]) {
+                    snapshot.have[static_cast<std::size_t>(piece)] = 1;
+                }
+            }
+        }
+        std::lock_guard lock(pieces_snapshot_mutex);
+        piece_snapshots.insert_or_assign(id, std::move(snapshot));
+    }
+
+    void refresh_piece_snapshot(
+        const std::string& id,
+        const lt::torrent_handle& handle
+    ) {
+        if (!handle.is_valid()) {
+            return;
+        }
+        try {
+            if (!handle.in_session()) {
+                return;
+            }
+            const auto metadata = handle.torrent_file();
+            if (!metadata || metadata->num_pieces() <= 0 || metadata->piece_length() <= 0) {
+                return;
+            }
+            const auto status = handle.status(lt::torrent_handle::query_pieces);
+            update_piece_snapshot_from_status(id, *metadata, status);
+        } catch (...) {
+        }
+    }
+
+    void mark_piece_have(const std::string& id, const std::uint32_t piece) {
+        std::lock_guard lock(pieces_snapshot_mutex);
+        const auto found = piece_snapshots.find(id);
+        if (found != piece_snapshots.end() && piece < found->second.have.size()) {
+            found->second.have[piece] = 1;
+        }
+    }
+
+    void mark_pieces_evicted(
+        const std::string& id,
+        const std::vector<std::uint32_t>& evicted_pieces
+    ) {
+        std::lock_guard lock(pieces_snapshot_mutex);
+        const auto found = piece_snapshots.find(id);
+        if (found == piece_snapshots.end()) {
+            return;
+        }
+        found->second.is_seeding = false;
+        for (const auto piece : evicted_pieces) {
+            if (piece < found->second.have.size()) {
+                found->second.have[piece] = 0;
+            }
+        }
+    }
+
+    void mark_torrent_seeding(const std::string& id) {
+        std::lock_guard lock(pieces_snapshot_mutex);
+        const auto found = piece_snapshots.find(id);
+        if (found != piece_snapshots.end()) {
+            found->second.is_seeding = true;
+            std::fill(found->second.have.begin(), found->second.have.end(), std::uint8_t{1});
+        }
+    }
+
+    std::optional<std::uint32_t> first_missing_piece_in_window(
+        const StreamRoute& route,
+        const std::uint64_t start_byte,
+        const std::uint64_t end_exclusive_byte
+    ) {
+        if (route.file_size == 0 || route.piece_size == 0 ||
+            start_byte >= route.file_size || end_exclusive_byte <= start_byte ||
+            route.file_size > std::numeric_limits<std::uint64_t>::max() - route.file_offset) {
+            return std::nullopt;
+        }
+        const auto clamped_end_exclusive = std::min(end_exclusive_byte, route.file_size);
+        const auto first_piece = (route.file_offset + start_byte) / route.piece_size;
+        const auto last_piece = (route.file_offset + clamped_end_exclusive - 1) / route.piece_size;
+        if (last_piece > std::numeric_limits<std::uint32_t>::max()) {
+            return std::nullopt;
+        }
+        bool has_snapshot = false;
+        {
+            std::lock_guard lock(pieces_snapshot_mutex);
+            has_snapshot = piece_snapshots.contains(route.torrent_id);
+        }
+        if (!has_snapshot) {
+            refresh_piece_snapshot(route.torrent_id, route.handle);
+        }
+        std::lock_guard lock(pieces_snapshot_mutex);
+        const auto found = piece_snapshots.find(route.torrent_id);
+        if (found == piece_snapshots.end() || found->second.num_pieces == 0) {
+            return static_cast<std::uint32_t>(first_piece);
+        }
+        const auto& snapshot = found->second;
+        if (snapshot.is_seeding) {
+            return std::nullopt;
+        }
+        const auto bounded_last = std::min(
+            last_piece,
+            static_cast<std::uint64_t>(snapshot.num_pieces - 1)
+        );
+        for (auto piece = first_piece; piece <= bounded_last; ++piece) {
+            const auto index = static_cast<std::uint32_t>(piece);
+            const auto have = index < snapshot.have.size() && snapshot.have[index] != 0;
+            if (!have && !piece_cache.contains(PieceKey{route.torrent_id, index})) {
+                return index;
+            }
+        }
+        return std::nullopt;
     }
 
     void handle_contiguous(
@@ -569,62 +723,71 @@ struct LibtorrentStreamBridge::Impl {
         const std::uint32_t piece_length = route.piece_size;
 
         if (route.file_size > 0 && route.piece_size > 0 &&
-            route.handle.is_valid() && route.handle.in_session()) {
-            try {
-                const auto metadata = route.handle.torrent_file();
-                if (metadata && metadata->piece_length() > 0 &&
-                    route.file_size <=
-                        std::numeric_limits<std::uint64_t>::max() - route.file_offset) {
-                    const auto file_end = route.file_offset + route.file_size;
-                    const auto first_piece = route.file_offset / route.piece_size;
-                    const auto last_piece = (file_end - 1) / route.piece_size;
-                    if (last_piece < static_cast<std::uint64_t>(metadata->num_pieces())) {
-                        const auto status = route.handle.status(lt::torrent_handle::query_pieces);
-                        const auto abs_offset = route.file_offset + clamped_offset;
-                        const auto start_piece = clamped_offset < route.file_size
-                            ? (abs_offset / route.piece_size)
-                            : (last_piece + 1);
-                        bool contiguous = clamped_offset < route.file_size;
-                        bool valid_pieces = true;
-                        for (auto piece = first_piece; piece <= last_piece; ++piece) {
-                            const auto piece_number = static_cast<int>(piece);
-                            const auto index = lt::piece_index_t(piece_number);
-                            const auto ready = status.is_seeding ||
-                                (piece_number < status.pieces.size() && status.pieces[index]);
-                            if (!ready) {
-                                if (piece >= start_piece) {
-                                    contiguous = false;
-                                }
-                                continue;
-                            }
-                            const auto piece_start = piece * route.piece_size;
-                            const auto raw_piece_bytes = metadata->piece_size(index);
-                            if (raw_piece_bytes <= 0) {
-                                valid_pieces = false;
-                                break;
-                            }
-                            const auto piece_bytes = static_cast<std::uint64_t>(raw_piece_bytes);
-                            const auto piece_end = piece_start + piece_bytes;
-                            const auto overlap_start = std::max(route.file_offset, piece_start);
-                            const auto overlap_end = std::min(file_end, piece_end);
-                            if (overlap_end <= overlap_start) {
-                                continue;
-                            }
-                            verified_file_bytes += (overlap_end - overlap_start);
-                            if (piece >= start_piece && contiguous) {
-                                const auto file_piece_end = overlap_end - route.file_offset;
-                                contiguous_end = std::max(contiguous_end, file_piece_end);
-                            }
+            route.file_size <= std::numeric_limits<std::uint64_t>::max() - route.file_offset) {
+            const auto compute_from_snapshot = [&](const PieceAvailabilitySnapshot& snapshot) {
+                const auto file_end = route.file_offset + route.file_size;
+                const auto first_piece = route.file_offset / route.piece_size;
+                const auto last_piece = (file_end - 1) / route.piece_size;
+                if (snapshot.num_pieces == 0 ||
+                    last_piece >= static_cast<std::uint64_t>(snapshot.num_pieces)) {
+                    return;
+                }
+                const auto abs_offset = route.file_offset + clamped_offset;
+                const auto start_piece = clamped_offset < route.file_size
+                    ? (abs_offset / route.piece_size)
+                    : (last_piece + 1);
+                bool contiguous = clamped_offset < route.file_size;
+                bool valid_pieces = true;
+                for (auto piece = first_piece; piece <= last_piece; ++piece) {
+                    const auto ready = snapshot.is_seeding ||
+                        (piece < snapshot.have.size() &&
+                         snapshot.have[static_cast<std::size_t>(piece)] != 0);
+                    if (!ready) {
+                        if (piece >= start_piece) {
+                            contiguous = false;
                         }
-                        if (!valid_pieces) {
-                            contiguous_end = clamped_offset;
-                            verified_file_bytes = 0;
-                        }
+                        continue;
+                    }
+                    const auto piece_start = piece * route.piece_size;
+                    const auto piece_bytes = snapshot_piece_bytes(snapshot, piece);
+                    if (piece_bytes == 0) {
+                        valid_pieces = false;
+                        break;
+                    }
+                    const auto piece_end = piece_start + piece_bytes;
+                    const auto overlap_start = std::max(route.file_offset, piece_start);
+                    const auto overlap_end = std::min(file_end, piece_end);
+                    if (overlap_end <= overlap_start) {
+                        continue;
+                    }
+                    verified_file_bytes += (overlap_end - overlap_start);
+                    if (piece >= start_piece && contiguous) {
+                        const auto file_piece_end = overlap_end - route.file_offset;
+                        contiguous_end = std::max(contiguous_end, file_piece_end);
                     }
                 }
-            } catch (...) {
-                contiguous_end = clamped_offset;
-                verified_file_bytes = 0;
+                if (!valid_pieces) {
+                    contiguous_end = clamped_offset;
+                    verified_file_bytes = 0;
+                }
+            };
+
+            bool found_snapshot = false;
+            {
+                std::lock_guard lock(pieces_snapshot_mutex);
+                const auto found = piece_snapshots.find(route.torrent_id);
+                if (found != piece_snapshots.end() && found->second.num_pieces > 0) {
+                    compute_from_snapshot(found->second);
+                    found_snapshot = true;
+                }
+            }
+            if (!found_snapshot) {
+                refresh_piece_snapshot(route.torrent_id, route.handle);
+                std::lock_guard lock(pieces_snapshot_mutex);
+                const auto found = piece_snapshots.find(route.torrent_id);
+                if (found != piece_snapshots.end() && found->second.num_pieces > 0) {
+                    compute_from_snapshot(found->second);
+                }
             }
         }
 
@@ -1249,6 +1412,56 @@ struct LibtorrentStreamBridge::Impl {
         }
     }
 
+    void handle_piece_finished(const lt::piece_finished_alert& alert) {
+        const auto id = torrent_id(alert.handle);
+        if (id.empty() || static_cast<int>(alert.piece_index) < 0) {
+            return;
+        }
+        const auto piece = static_cast<std::uint32_t>(static_cast<int>(alert.piece_index));
+        mark_piece_have(id, piece);
+        if (revoked_torrents.contains(id)) {
+            return;
+        }
+        bool updated_blocking_demand = false;
+        for (auto& [demand_id, demand] : active_demands) {
+            static_cast<void>(demand_id);
+            if (demand.route.torrent_id != id || !demand.needs_data ||
+                demand.route.piece_size == 0) {
+                continue;
+            }
+            const auto blocking_piece = static_cast<std::uint32_t>(
+                (demand.route.file_offset + demand.range.start) / demand.route.piece_size
+            );
+            if (blocking_piece == piece) {
+                demand.needs_data = false;
+                updated_blocking_demand = true;
+            }
+        }
+        bool frontier_finished = updated_blocking_demand;
+        if (!frontier_finished) {
+            if (const auto frontier = frontier_pieces.find(id);
+                frontier != frontier_pieces.end() && frontier->second == piece) {
+                frontier_finished = true;
+            } else if (const auto schedule = current_schedules.find(id);
+                       schedule != current_schedules.end() &&
+                       !schedule->second.deadline_order.empty() &&
+                       schedule->second.deadline_order.front() == piece) {
+                frontier_finished = true;
+            }
+        }
+        if (frontier_finished) {
+            recompute_schedule(id);
+        }
+    }
+
+    void handle_torrent_finished(const lt::torrent_finished_alert& alert) {
+        const auto id = torrent_id(alert.handle);
+        if (id.empty()) {
+            return;
+        }
+        mark_torrent_seeding(id);
+    }
+
     void handle_hash_failed(const lt::hash_failed_alert& alert) {
         const PieceKey key{
             torrent_id(alert.handle),
@@ -1266,8 +1479,15 @@ struct LibtorrentStreamBridge::Impl {
         std::map<std::uint32_t, scheduler::PriorityClass> combined;
         std::optional<lt::torrent_handle> handle;
         std::vector<scheduler::StreamDemand> demands;
+        const ActiveDemand* latest_reader = nullptr;
         for (const auto& [demand_id, demand] : active_demands) {
-            if (demand.route.torrent_id != id || !demand.needs_data) {
+            if (demand.route.torrent_id != id) {
+                continue;
+            }
+            if (latest_reader == nullptr || demand_id > latest_reader->id) {
+                latest_reader = &demand;
+            }
+            if (!demand.needs_data) {
                 continue;
             }
             handle = demand.route.handle;
@@ -1288,18 +1508,82 @@ struct LibtorrentStreamBridge::Impl {
                     }),
             });
         }
+        if (latest_reader != nullptr) {
+            anchors.insert_or_assign(id, StreamAnchor{
+                latest_reader->route,
+                latest_reader->range,
+                false,
+            });
+        }
+        scheduler::StreamWindow effective_window = window;
+        std::optional<std::uint32_t> scheduled_frontier;
         const auto anchor = anchors.find(id);
-        if (demands.empty() && anchor != anchors.end()) {
-            handle = anchor->second.route.handle;
+        if (demands.empty() && anchor != anchors.end() &&
+            anchor->second.route.file_size > 0 && anchor->second.route.piece_size > 0) {
+            const auto& route = anchor->second.route;
+            handle = route.handle;
+            const auto anchor_start = std::min(anchor->second.range.start, route.file_size - 1);
+            const auto anchor_piece = static_cast<std::uint32_t>(
+                (route.file_offset + anchor_start) / route.piece_size
+            );
+            const auto max_ahead_bytes = std::max(
+                window.critical_bytes,
+                saturating_sum(window.playback_bytes, window.readahead_bytes)
+            );
+            const auto horizon_end_exclusive = std::min(
+                saturating_sum(anchor_start, max_ahead_bytes),
+                route.file_size
+            );
+            const auto frontier = first_missing_piece_in_window(
+                route,
+                anchor_start,
+                horizon_end_exclusive
+            );
+            http::ByteRange demand_range = anchor->second.range;
+            auto demand_kind = anchor->second.prefetch
+                ? scheduler::DemandKind::prefetch
+                : scheduler::DemandKind::anchor;
+            if (frontier.has_value()) {
+                scheduled_frontier = *frontier;
+                if (*frontier > anchor_piece) {
+                    const auto piece_abs_start =
+                        static_cast<std::uint64_t>(*frontier) * route.piece_size;
+                    const auto file_start = std::min(
+                        piece_abs_start > route.file_offset
+                            ? piece_abs_start - route.file_offset
+                            : std::uint64_t{0},
+                        route.file_size - 1
+                    );
+                    demand_range = bounded_demand_range(
+                        route,
+                        {0, route.file_size - 1},
+                        file_start
+                    );
+                    demand_kind = scheduler::DemandKind::anchor;
+                    const auto next_after_frontier = std::min(
+                        saturating_sum(demand_range.end, 1),
+                        route.file_size
+                    );
+                    const auto remaining_budget = horizon_end_exclusive > next_after_frontier
+                        ? horizon_end_exclusive - next_after_frontier
+                        : std::uint64_t{0};
+                    const auto eff_critical = std::min(window.critical_bytes, remaining_budget);
+                    const auto after_critical = remaining_budget - eff_critical;
+                    const auto eff_playback = std::min(window.playback_bytes, after_critical);
+                    const auto after_playback = after_critical - eff_playback;
+                    const auto eff_readahead = std::min(window.readahead_bytes, after_playback);
+                    effective_window.critical_bytes = eff_critical;
+                    effective_window.playback_bytes = eff_playback;
+                    effective_window.readahead_bytes = eff_readahead;
+                }
+            }
             demands.push_back({
                 0,
-                anchor->second.route.file_offset,
-                anchor->second.route.file_size,
-                anchor->second.route.piece_size,
-                anchor->second.range,
-                anchor->second.prefetch
-                    ? scheduler::DemandKind::prefetch
-                    : scheduler::DemandKind::anchor,
+                route.file_offset,
+                route.file_size,
+                route.piece_size,
+                demand_range,
+                demand_kind,
             });
         }
         std::map<std::uint32_t, int> first_blocks;
@@ -1312,12 +1596,19 @@ struct LibtorrentStreamBridge::Impl {
         }
         scheduler::StreamDemandPlan plan;
         try {
-            plan = scheduler::build_stream_demand_plan(std::move(demands), window);
+            plan = scheduler::build_stream_demand_plan(std::move(demands), effective_window);
             for (const auto& priority : plan.pieces) {
                 combined.insert_or_assign(priority.piece, priority.priority);
             }
         } catch (...) {
             return;
+        }
+        if (scheduled_frontier.has_value()) {
+            frontier_pieces.insert_or_assign(id, *scheduled_frontier);
+        } else if (!plan.deadline_order.empty()) {
+            frontier_pieces.insert_or_assign(id, plan.deadline_order.front());
+        } else {
+            frontier_pieces.erase(id);
         }
         if (const auto focused = active_demands.find(plan.focused_demand_id);
             focused != active_demands.end()) {
@@ -1421,7 +1712,10 @@ struct LibtorrentStreamBridge::Impl {
                 handle->reset_piece_deadline(lt::piece_index_t(static_cast<int>(piece)));
             } catch (...) {
             }
-            requested_reads.erase(PieceKey{id, piece});
+            const PieceKey key{id, piece};
+            if (!piece_waiters.contains(key)) {
+                requested_reads.erase(key);
+            }
         };
         const auto jumped = !previous_deadlines.empty() && !next_deadlines.empty() &&
             std::ranges::none_of(previous_deadlines, in_next);
@@ -1531,6 +1825,7 @@ struct LibtorrentStreamBridge::Impl {
             alert.buffer.get(),
             alert.buffer.get() + alert.size
         );
+        mark_piece_have(key.torrent_id, key.piece);
         last_ready_pieces.insert_or_assign(key.torrent_id, key.piece);
         piece_cache.put(key, data);
         const auto found = piece_waiters.find(key);
@@ -1591,6 +1886,11 @@ struct LibtorrentStreamBridge::Impl {
     void remove_torrent(const std::string& id) {
         revoked_torrents.insert(id);
         anchors.erase(id);
+        frontier_pieces.erase(id);
+        {
+            std::lock_guard lock(pieces_snapshot_mutex);
+            piece_snapshots.erase(id);
+        }
         retention.erase(id);
         resume_save_requests.erase(id);
         piece_cache.erase_torrent(id);
@@ -1691,7 +1991,7 @@ struct LibtorrentStreamBridge::Impl {
         return id;
     }
 
-    BackendStats::Stream progress_for(const StreamRoute& route) const {
+    BackendStats::Stream progress_for(const StreamRoute& route) {
         BackendStats::Stream result{};
         result.stream_id = route.stream_id;
         result.file_index = route.file_index;
@@ -1753,6 +2053,7 @@ struct LibtorrentStreamBridge::Impl {
                 return result;
             }
             const auto status = route.handle.status(lt::torrent_handle::query_pieces);
+            update_piece_snapshot_from_status(route.torrent_id, *metadata, status);
             bool contiguous = true;
             for (auto piece = first_piece; piece <= last_piece; ++piece) {
                 const auto piece_number = static_cast<int>(piece);
@@ -1989,6 +2290,7 @@ struct LibtorrentStreamBridge::Impl {
             state.evicted.push_back({piece, now, memory_store != nullptr});
         }
         route.handle.nuvio_evict_pieces(indices);
+        mark_pieces_evicted(route.torrent_id, evictions);
         if (memory_store) {
             return;
         }
@@ -2149,20 +2451,35 @@ struct LibtorrentStreamBridge::Impl {
 
     StreamBridgeStats statistics() {
         StreamBridgeStats result{};
+        std::vector<StreamRoute> routes_snapshot;
+        bool should_refresh = false;
+        const auto now = std::chrono::steady_clock::now();
         {
             std::lock_guard lock(routes_mutex);
             result.active_streams = saturating_count(routes.size());
-            const auto now = std::chrono::steady_clock::now();
             if (now >= next_progress_sample) {
-                stream_progress_cache.clear();
-                stream_progress_cache.reserve(routes.size());
+                should_refresh = true;
+                routes_snapshot.reserve(routes.size());
                 for (const auto& [target, route] : routes) {
                     static_cast<void>(target);
-                    stream_progress_cache.push_back(progress_for(route));
+                    routes_snapshot.push_back(route);
                 }
+            } else {
+                result.streams = stream_progress_cache;
+            }
+        }
+        if (should_refresh) {
+            std::vector<BackendStats::Stream> refreshed;
+            refreshed.reserve(routes_snapshot.size());
+            for (const auto& route : routes_snapshot) {
+                refreshed.push_back(progress_for(route));
+            }
+            {
+                std::lock_guard lock(routes_mutex);
+                stream_progress_cache = refreshed;
                 next_progress_sample = now + std::chrono::milliseconds(250);
             }
-            result.streams = stream_progress_cache;
+            result.streams = std::move(refreshed);
         }
         result.active_http_requests = server->active_request_count();
         result.active_demands = saturating_count(active_demands.size());
@@ -2207,6 +2524,11 @@ struct LibtorrentStreamBridge::Impl {
         requested_reads.clear();
         partial_blocks.clear();
         anchors.clear();
+        frontier_pieces.clear();
+        {
+            std::lock_guard lock(pieces_snapshot_mutex);
+            piece_snapshots.clear();
+        }
         retention.clear();
         resume_save_requests.clear();
         last_ready_pieces.clear();
@@ -2241,6 +2563,9 @@ struct LibtorrentStreamBridge::Impl {
     std::atomic_uint64_t next_demand_id = 1;
     std::unordered_map<std::uint64_t, ActiveDemand> active_demands;
     std::unordered_map<std::string, StreamAnchor> anchors;
+    std::unordered_map<std::string, std::uint32_t> frontier_pieces;
+    std::mutex pieces_snapshot_mutex;
+    std::unordered_map<std::string, PieceAvailabilitySnapshot> piece_snapshots;
     std::unordered_map<std::string, CurrentSchedule> current_schedules;
     std::unordered_map<std::string, std::uint32_t> last_ready_pieces;
     std::unordered_map<PieceKey, std::vector<std::shared_ptr<PieceWaiter>>, PieceKeyHash>
@@ -2315,6 +2640,14 @@ std::vector<StoppedStream> LibtorrentStreamBridge::pop_expired_streams() {
 
 void LibtorrentStreamBridge::handle_read_piece(const lt::read_piece_alert& alert) {
     impl_->handle_read_piece(alert);
+}
+
+void LibtorrentStreamBridge::handle_piece_finished(const lt::piece_finished_alert& alert) {
+    impl_->handle_piece_finished(alert);
+}
+
+void LibtorrentStreamBridge::handle_torrent_finished(const lt::torrent_finished_alert& alert) {
+    impl_->handle_torrent_finished(alert);
 }
 
 void LibtorrentStreamBridge::handle_block_finished(const lt::block_finished_alert& alert) {

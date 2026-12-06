@@ -510,6 +510,7 @@ lt::settings_pack make_settings(
             lt::alert_category::performance_warning |
             lt::alert_category::dht |
             lt::alert_category::file_progress |
+            lt::alert_category::piece_progress |
             lt::alert_category::block_progress
     );
     if (config.upload_mode == NUVIO_ENGINE_UPLOAD_LIMITED) {
@@ -721,7 +722,8 @@ public:
         if (piece_files_) {
             discard_unverified_piece_files(params);
         }
-        params.flags |= lt::torrent_flags::upload_mode;
+        params.flags |= lt::torrent_flags::upload_mode |
+            lt::torrent_flags::sequential_download;
         params.flags &= ~lt::torrent_flags::auto_managed;
         params.flags &= ~lt::torrent_flags::paused;
         auto context = std::make_unique<RequestContext>();
@@ -968,6 +970,9 @@ public:
                 handle_added(*added, events);
             } else if (const auto* block = lt::alert_cast<lt::block_finished_alert>(alert)) {
                 stream_bridge_->handle_block_finished(*block);
+            } else if (const auto* piece_finished =
+                           lt::alert_cast<lt::piece_finished_alert>(alert)) {
+                stream_bridge_->handle_piece_finished(*piece_finished);
             } else if (const auto* piece = lt::alert_cast<lt::read_piece_alert>(alert)) {
                 stream_bridge_->handle_read_piece(*piece);
             } else if (const auto* failed_hash = lt::alert_cast<lt::hash_failed_alert>(alert)) {
@@ -985,6 +990,7 @@ public:
                 handle_resume_save_failed(*failed, events);
             } else if (const auto* finished = lt::alert_cast<lt::torrent_finished_alert>(alert)) {
                 handle_torrent_finished(*finished);
+                stream_bridge_->handle_torrent_finished(*finished);
                 request_resume_save(
                     finished->handle,
                     lt::torrent_handle::only_if_modified |
@@ -1736,7 +1742,10 @@ private:
 
     void activate_torrent(const std::string& id, const lt::torrent_handle& handle) {
         pending_cache_unloads_.erase(id);
-        handle.set_flags(lt::torrent_flags::upload_mode);
+        handle.set_flags(
+            lt::torrent_flags::upload_mode |
+                lt::torrent_flags::sequential_download
+        );
         handle.set_flags(
             lt::torrent_flags_t{},
             lt::torrent_flags::paused | lt::torrent_flags::auto_managed
@@ -2161,6 +2170,7 @@ private:
             });
         } else {
             try {
+                alert.handle.set_flags(lt::torrent_flags::sequential_download);
                 alert.handle.unset_flags(lt::torrent_flags::upload_mode);
                 events.push_back(prepared_event(alert.handle, id, pending->second));
                 request_resume_save(

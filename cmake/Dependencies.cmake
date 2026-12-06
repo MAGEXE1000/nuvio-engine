@@ -108,7 +108,7 @@ function(nuvio_engine_add_libtorrent)
         "nuvio_reqq"
         "nuvio_block_start"
         "nuvio_boost_attempts"
-        "nuvio_top"
+        "nuvio_top_seq"
         "nuvio_metadata_pipeline"
         "nuvio_hedge_blocks"
         "nuvio_evict_pieces"

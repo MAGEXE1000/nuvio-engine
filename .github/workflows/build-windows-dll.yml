@@ -66,6 +66,9 @@ jobs:
       - name: Build and verify Windows x86_64 package
         run: |
           set -euo pipefail
+          if [ -d /source/platform/windows/.deps/sources/libtorrent-2.0.12/.git ]; then
+            git -C /source/platform/windows/.deps/sources/libtorrent-2.0.12 checkout -- .
+          fi
           /source/scripts/build-windows-package-in-container.sh x86_64
           ls -lh /source/platform/windows/dist/
           cat /source/platform/windows/dist/nuvio-engine-windows-x86_64.zip.sha256

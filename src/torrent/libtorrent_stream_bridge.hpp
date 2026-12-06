@@ -68,6 +68,8 @@ public:
     void poll();
     [[nodiscard]] std::vector<StoppedStream> pop_expired_streams();
     void handle_read_piece(const lt::read_piece_alert& alert);
+    void handle_piece_finished(const lt::piece_finished_alert& alert);
+    void handle_torrent_finished(const lt::torrent_finished_alert& alert);
     void handle_block_finished(const lt::block_finished_alert& alert);
     void handle_hash_failed(const lt::hash_failed_alert& alert);
     [[nodiscard]] std::string stop_stream(const std::string& stream_id);
