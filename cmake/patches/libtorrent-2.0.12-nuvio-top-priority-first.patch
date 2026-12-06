@@ -1,20 +1,34 @@
 diff --git a/src/piece_picker.cpp b/src/piece_picker.cpp
+index 8bd90ae..a0b2692 100644
 --- a/src/piece_picker.cpp
 +++ b/src/piece_picker.cpp
-@@ -2047,0 +2048,14 @@
+@@ -2047,0 +2048,27 @@ namespace {
++		for (auto const& nuvio_dp : m_downloads[piece_pos::piece_downloading])
++		{
++			if (piece_priority(nuvio_dp.index) != top_priority) continue;
++			if (!is_piece_free(nuvio_dp.index, pieces)) continue;
++			ret |= picker_log_alert::prioritize_partials;
++			num_blocks = add_blocks_downloading(nuvio_dp, pieces
++				, interesting_blocks, backup_blocks
++				, backup_blocks2, num_blocks
++				, 0, peer, options);
++			ignored_pieces.push_back(nuvio_dp.index);
++			if (num_blocks <= 0) return ret;
++		}
 +		for (piece_index_t nuvio_top_seq = m_cursor;
 +			nuvio_top_seq < m_reverse_cursor; ++nuvio_top_seq)
 +		{
 +			if (piece_priority(nuvio_top_seq) != top_priority) continue;
++			if (m_piece_map[nuvio_top_seq].download_queue() != piece_pos::piece_open) continue;
 +			if (!is_piece_free(nuvio_top_seq, pieces)) continue;
 +			ret |= picker_log_alert::prio_sequential_pieces;
 +			num_blocks = add_blocks(nuvio_top_seq, pieces
 +				, interesting_blocks, backup_blocks
 +				, backup_blocks2, num_blocks
-+				, prefer_contiguous_blocks, peer, ignored_pieces
++				, 0, peer, ignored_pieces
 +				, options & ~prioritize_partials);
 +			ignored_pieces.push_back(nuvio_top_seq);
 +			if (num_blocks <= 0) return ret;
 +		}
-@@ -2073,0 +2088 @@
+@@ -2073,0 +2101 @@ namespace {
 +				if (contains(ignored_pieces, dp.index)) continue;

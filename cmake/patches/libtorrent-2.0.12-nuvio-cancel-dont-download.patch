@@ -1,0 +1,53 @@
+diff --git a/include/libtorrent/torrent.hpp b/include/libtorrent/torrent.hpp
+index 539c34e..02f9388 100644
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -651,0 +652 @@ namespace libtorrent {
++		void nuvio_cancel_dont_download();
+diff --git a/src/torrent.cpp b/src/torrent.cpp
+index 85f83de..5375b7f 100644
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -5479,0 +5480,22 @@ namespace {
++	void torrent::nuvio_cancel_dont_download()
++	{
++		if (!has_picker() || m_abort) return;
++		for (auto* p : m_connections)
++		{
++			TORRENT_INCREMENT(m_iterating_connections);
++			std::vector<pending_block> dq = p->download_queue();
++			for (auto const& k : dq)
++			{
++				if (k.not_wanted || k.timed_out) continue;
++				if (m_picker->piece_priority(k.block.piece_index) != dont_download) continue;
++				p->cancel_request(k.block, true);
++			}
++			std::vector<pending_block> rq = p->request_queue();
++			for (auto const& k : rq)
++			{
++				if (m_picker->piece_priority(k.block.piece_index) != dont_download) continue;
++				p->cancel_request(k.block, true);
++			}
++		}
++	}
++
+@@ -5521 +5543,2 @@ namespace {
+-			if (has_picker()) m_picker->set_piece_priority(piece, low_priority);
++			if (has_picker() && m_picker->piece_priority(piece) != dont_download)
++				m_picker->set_piece_priority(piece, low_priority);
+@@ -5617,0 +5641 @@ namespace {
++			if (priority == dont_download) nuvio_cancel_dont_download();
+@@ -5650,0 +5675 @@ namespace {
++		bool any_dont_download = false;
+@@ -5669,0 +5695,7 @@ namespace {
++			if (p.second == dont_download)
++			{
++				any_dont_download = true;
++#ifndef TORRENT_DISABLE_STREAMING
++				remove_time_critical_piece(p.first);
++#endif
++			}
+@@ -5678,0 +5711 @@ namespace {
++		if (any_dont_download) nuvio_cancel_dont_download();
+@@ -5723,0 +5757 @@ namespace {
++			nuvio_cancel_dont_download();

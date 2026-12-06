@@ -57,6 +57,7 @@ if(NUVIO_ENGINE_ENABLE_LIBTORRENT)
     target_sources(
         nuvio_engine
         PRIVATE
+            src/torrent/async_disk_io.cpp
             src/torrent/libtorrent_backend.cpp
             src/torrent/libtorrent_stream_bridge.cpp
             src/torrent/memory_disk_io.cpp

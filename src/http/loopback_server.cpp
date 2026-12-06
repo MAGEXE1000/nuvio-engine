@@ -293,25 +293,17 @@ private:
 
 bool configure_client_socket(const NativeSocket socket) {
 #if defined(_WIN32)
-    constexpr DWORD timeout = 5000;
+    constexpr DWORD receive_timeout = 5000;
     setsockopt(
         socket,
         SOL_SOCKET,
         SO_RCVTIMEO,
-        reinterpret_cast<const char*>(&timeout),
-        sizeof(timeout)
-    );
-    setsockopt(
-        socket,
-        SOL_SOCKET,
-        SO_SNDTIMEO,
-        reinterpret_cast<const char*>(&timeout),
-        sizeof(timeout)
+        reinterpret_cast<const char*>(&receive_timeout),
+        sizeof(receive_timeout)
     );
 #else
-    constexpr timeval timeout{5, 0};
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    constexpr timeval receive_timeout{5, 0};
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &receive_timeout, sizeof(receive_timeout));
 #if defined(SO_NOSIGPIPE)
     constexpr int enabled = 1;
     if (setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {

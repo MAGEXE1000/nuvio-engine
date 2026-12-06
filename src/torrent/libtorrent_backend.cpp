@@ -3,6 +3,7 @@
 #include "cache/disk_cache_manager.hpp"
 #include "storage/atomic_file.hpp"
 #include "storage/memory_piece_store.hpp"
+#include "torrent/async_disk_io.hpp"
 #include "torrent/memory_disk_io.hpp"
 #include "storage/range_release.hpp"
 
@@ -78,8 +79,8 @@ RuntimeTuning default_runtime_tuning(const nuvio_engine_torrent_profile profile)
             80,
             50,
             50,
-            192,
-            2,
+            128,
+            1,
             6,
             5,
             20,
@@ -94,8 +95,8 @@ RuntimeTuning default_runtime_tuning(const nuvio_engine_torrent_profile profile)
             250,
             150,
             150,
-            384,
-            3,
+            192,
+            1,
             6,
             5,
             25,
@@ -110,8 +111,8 @@ RuntimeTuning default_runtime_tuning(const nuvio_engine_torrent_profile profile)
             450,
             250,
             250,
-            500,
-            3,
+            256,
+            1,
             6,
             5,
             25,
@@ -126,8 +127,8 @@ RuntimeTuning default_runtime_tuning(const nuvio_engine_torrent_profile profile)
         250,
         150,
         150,
-        384,
-        3,
+        192,
+        1,
         6,
         5,
         25,
@@ -225,11 +226,11 @@ void apply_tuning_entry(
         }
     } else if (key == "max_out_request_queue") {
         if (const auto parsed = parse_int64(value)) {
-            tuning.max_out_request_queue = clamp_int_range(*parsed, 192, 500);
+            tuning.max_out_request_queue = clamp_int_range(*parsed, 128, 500);
         }
     } else if (key == "request_queue_time_seconds") {
         if (const auto parsed = parse_int64(value)) {
-            tuning.request_queue_time_seconds = clamp_int_range(*parsed, 2, 5);
+            tuning.request_queue_time_seconds = clamp_int_range(*parsed, 1, 5);
         }
     } else if (key == "request_timeout_seconds") {
         if (const auto parsed = parse_int64(value)) {
@@ -499,6 +500,7 @@ lt::settings_pack make_settings(
             config.tls_ca_bundle_path
         );
     }
+    settings.set_int(lt::settings_pack::alert_queue_size, 16384);
     settings.set_int(
         lt::settings_pack::alert_mask,
         lt::alert_category::error |
@@ -576,9 +578,7 @@ SessionBootstrap make_session_bootstrap(const ProtocolBackendConfig& config) {
         const auto root = payload_root(config);
         prepare_cache_root(root);
         bootstrap.piece_files = !storage::supports_range_release(root);
-        bootstrap.params.disk_io_constructor = bootstrap.piece_files
-            ? lt::nuvio_piece_disk_io_constructor
-            : lt::posix_disk_io_constructor;
+        bootstrap.params.disk_io_constructor = async_disk_io_constructor(bootstrap.piece_files);
     }
     try {
         const auto state = storage::read_bounded_file(
