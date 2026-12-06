@@ -494,6 +494,7 @@ lt::settings_pack make_settings(
         tuning.max_out_request_queue
     );
     settings.set_int(lt::settings_pack::whole_pieces_threshold, 0);
+    settings.set_int(lt::settings_pack::stop_tracker_timeout, 1);
     if (!config.tls_ca_bundle_path.empty()) {
         settings.set_str(
             lt::settings_pack::nuvio_ssl_ca_bundle,
