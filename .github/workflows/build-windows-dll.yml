@@ -1,0 +1,155 @@
+name: Build Windows x86_64 nuvio_engine.dll
+
+on:
+  push:
+    branches:
+      - nuvio-desktop-turbo
+  workflow_dispatch:
+
+jobs:
+  build-windows-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            bzip2 \
+            ca-certificates \
+            curl \
+            git \
+            make \
+            ninja-build \
+            perl \
+            python3 \
+            unzip \
+            xz-utils
+
+      - name: Install pinned CMake 3.31.12 and llvm-mingw 20260407 UCRT
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 5 --retry-all-errors --silent --show-error \
+            --output /tmp/cmake.tar.gz \
+            "https://github.com/Kitware/CMake/releases/download/v3.31.12/cmake-3.31.12-linux-x86_64.tar.gz"
+          sudo mkdir -p /opt/cmake
+          sudo tar -xzf /tmp/cmake.tar.gz --strip-components=1 -C /opt/cmake
+          rm -f /tmp/cmake.tar.gz
+          sudo ln -sf /opt/cmake/bin/cmake /usr/local/bin/cmake
+          sudo ln -sf /opt/cmake/bin/ctest /usr/local/bin/ctest
+          cmake --version
+
+          curl --fail --location --retry 5 --retry-all-errors --silent --show-error \
+            --output /tmp/llvm-mingw.tar.xz \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/20260407/llvm-mingw-20260407-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          sudo mkdir -p /opt/llvm-mingw
+          sudo tar -xJf /tmp/llvm-mingw.tar.xz --strip-components=1 -C /opt/llvm-mingw
+          rm -f /tmp/llvm-mingw.tar.xz
+          /opt/llvm-mingw/bin/x86_64-w64-mingw32-clang++ --version
+
+      - name: Cache native dependencies
+        uses: actions/cache@v4
+        with:
+          path: platform/windows/.deps
+          key: nuvio-win-x86_64-deps-v1-boost1860-lt2012-openssl357
+
+      - name: Bind-mount workspace at /source
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /source
+          sudo mount --bind "$GITHUB_WORKSPACE" /source
+          git config --global --add safe.directory '*'
+
+      - name: Build and verify Windows x86_64 package
+        run: |
+          set -euo pipefail
+          /source/scripts/build-windows-package-in-container.sh x86_64
+          ls -lh /source/platform/windows/dist/
+          cat /source/platform/windows/dist/nuvio-engine-windows-x86_64.zip.sha256
+
+      - name: Unmount /source
+        if: always()
+        run: |
+          sudo umount /source || true
+
+      - name: Upload built package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-engine-windows-x86_64-pkg
+          path: |
+            platform/windows/dist/nuvio-engine-windows-x86_64.zip
+            platform/windows/dist/nuvio-engine-windows-x86_64.zip.sha256
+          if-no-files-found: error
+
+  verify-windows-native:
+    needs: build-windows-x86_64
+    runs-on: windows-latest
+    steps:
+      - name: Download built package
+        uses: actions/download-artifact@v4
+        with:
+          name: nuvio-engine-windows-x86_64-pkg
+          path: dist
+
+      - name: Unpack and run native Windows smoke tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive -Path dist\nuvio-engine-windows-x86_64.zip -DestinationPath unpacked -Force
+          $pkg = 'unpacked\nuvio-engine-windows-x86_64'
+          $dll = "$pkg\bin\nuvio_engine.dll"
+          $smoke = "$pkg\tools\nuvio_engine_smoke.exe"
+          Copy-Item $dll "$pkg\tools\nuvio_engine.dll" -Force
+
+          Write-Host "=== DLL metadata ==="
+          Get-Item $dll | Select-Object Name, Length, LastWriteTime
+          Get-FileHash $dll -Algorithm SHA256
+          Get-Content "$pkg\BUILD-INFO.txt"
+
+          Write-Host "=== Smoke run 1: default config ==="
+          Remove-Item -Recurse -Force 'C:\tmp\nuvio-engine-c-data','C:\tmp\nuvio-engine-c-cache','C:\tmp\nuvio-engine-c-legacy-data','C:\tmp\nuvio-engine-c-legacy-cache' -ErrorAction SilentlyContinue
+          & $smoke
+          if ($LASTEXITCODE -ne 0) { throw "Smoke test run 1 failed with exit code $LASTEXITCODE" }
+          Write-Host "Smoke test run 1 PASSED (exit 0)"
+
+          Write-Host "=== Smoke run 2: sidecar nuvio-tuning.conf (Turbo + clamping check) ==="
+          New-Item -ItemType Directory -Force -Path 'C:\tmp\nuvio-engine-c-data' | Out-Null
+          @"
+          # Nuvio Desktop runtime tuning test
+          version=1
+          connections_limit=550
+          connection_speed=300
+          torrent_connect_boost=300
+          max_out_request_queue=500
+          request_queue_time_seconds=3
+          request_timeout_seconds=8
+          peer_connect_timeout_seconds=5
+          handshake_timeout_seconds=25
+          enable_outgoing_utp=1
+          enable_incoming_utp=1
+          max_queued_disk_bytes=100663296
+          aio_threads=8
+          critical_window_bytes=50331648
+          critical_piece_limit=64
+          playback_window_bytes=134217728
+          readahead_max_bytes=1073741824
+          "@ | Set-Content -Path 'C:\tmp\nuvio-engine-c-data\nuvio-tuning.conf' -Encoding UTF8
+          & $smoke
+          if ($LASTEXITCODE -ne 0) { throw "Smoke test run 2 failed with exit code $LASTEXITCODE" }
+          Write-Host "Smoke test run 2 PASSED (exit 0)"
+
+          New-Item -ItemType Directory -Force -Path verified | Out-Null
+          Copy-Item $dll verified\nuvio_engine.dll -Force
+          Copy-Item $smoke verified\nuvio_engine_smoke.exe -Force
+          Copy-Item dist\nuvio-engine-windows-x86_64.zip verified\ -Force
+          Copy-Item dist\nuvio-engine-windows-x86_64.zip.sha256 verified\ -Force
+
+      - name: Upload verified Windows x86_64 DLL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-engine-windows-x86_64-verified
+          path: verified/*
+          if-no-files-found: error

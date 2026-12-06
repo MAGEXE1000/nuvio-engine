@@ -35,6 +35,13 @@ struct StreamBridgeStats {
     std::vector<BackendStats::Stream> streams{};
 };
 
+struct StreamWindowTuning {
+    std::uint64_t critical_window_bytes = 24ULL * 1024ULL * 1024ULL;
+    std::uint32_t critical_piece_limit = 32;
+    std::uint64_t playback_window_bytes = 64ULL * 1024ULL * 1024ULL;
+    std::uint64_t readahead_max_bytes = 512ULL * 1024ULL * 1024ULL;
+};
+
 class LibtorrentStreamBridge {
 public:
     LibtorrentStreamBridge(
@@ -43,7 +50,8 @@ public:
         std::uint64_t disk_capacity_bytes,
         std::chrono::milliseconds inactivity_timeout,
         bool piece_files,
-        std::shared_ptr<storage::MemoryPieceStore> memory_store = {}
+        std::shared_ptr<storage::MemoryPieceStore> memory_store = {},
+        StreamWindowTuning window_tuning = {}
     );
     ~LibtorrentStreamBridge();
 

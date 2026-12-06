@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cctype>
 #include <condition_variable>
@@ -48,12 +49,16 @@ namespace {
 constexpr std::size_t maximum_http_commands = 4096;
 constexpr std::size_t stream_worker_count = 8;
 constexpr std::chrono::seconds piece_wait_timeout{60};
-constexpr std::uint64_t critical_window_bytes = 8 * 1024 * 1024;
-constexpr std::uint32_t critical_piece_limit = 16;
-constexpr std::uint64_t playback_window_bytes = 32 * 1024 * 1024;
-constexpr std::uint64_t minimum_readahead_bytes = 64 * 1024 * 1024;
-constexpr std::uint64_t maximum_readahead_bytes = 256 * 1024 * 1024;
-constexpr std::uint64_t metadata_tail_bytes = 2 * 1024 * 1024;
+constexpr std::uint64_t min_critical_window_bytes = 12ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t max_critical_window_bytes = 64ULL * 1024ULL * 1024ULL;
+constexpr std::uint32_t min_critical_piece_limit = 16;
+constexpr std::uint32_t max_critical_piece_limit = 64;
+constexpr std::uint64_t min_playback_window_bytes = 48ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t max_playback_window_bytes = 160ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t min_readahead_max_bytes = 128ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t max_readahead_max_bytes = 1024ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t minimum_readahead_bytes = 64ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t metadata_tail_bytes = 2ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t block_bytes = 16 * 1024;
 constexpr std::uint64_t retained_behind_bytes = 64 * 1024 * 1024;
 constexpr std::uint64_t memory_retained_behind_bytes = 16 * 1024 * 1024;
@@ -78,12 +83,103 @@ std::uint64_t saturating_product(const std::uint64_t left, const std::uint64_t r
         : left * right;
 }
 
-std::uint64_t readahead_for_disk_budget(const std::uint64_t disk_capacity_bytes) {
-    return std::clamp(
+std::uint64_t readahead_for_disk_budget(
+    const std::uint64_t disk_capacity_bytes,
+    const std::uint64_t playback_bytes,
+    const std::uint64_t maximum_readahead
+) {
+    const auto minimum_total = std::max(minimum_readahead_bytes, playback_bytes);
+    const auto effective_max = std::max(maximum_readahead, minimum_total);
+    const auto total_window = std::clamp(
         disk_capacity_bytes / 4,
-        minimum_readahead_bytes,
-        maximum_readahead_bytes
+        minimum_total,
+        effective_max
     );
+    return total_window - playback_bytes;
+}
+
+scheduler::StreamWindow make_stream_window(
+    const std::uint64_t disk_capacity_bytes,
+    const StreamWindowTuning& tuning
+) {
+    const auto critical = std::clamp(
+        tuning.critical_window_bytes,
+        min_critical_window_bytes,
+        max_critical_window_bytes
+    );
+    const auto critical_pieces = std::clamp(
+        tuning.critical_piece_limit,
+        min_critical_piece_limit,
+        max_critical_piece_limit
+    );
+    const auto playback = std::clamp(
+        tuning.playback_window_bytes,
+        min_playback_window_bytes,
+        max_playback_window_bytes
+    );
+    const auto readahead_max = std::clamp(
+        tuning.readahead_max_bytes,
+        min_readahead_max_bytes,
+        max_readahead_max_bytes
+    );
+    return {
+        critical,
+        critical_pieces,
+        playback,
+        readahead_for_disk_budget(disk_capacity_bytes, playback, readahead_max),
+        metadata_tail_bytes,
+    };
+}
+
+struct ParsedContiguousRequest {
+    std::string base_target;
+    std::uint64_t offset = 0;
+    bool valid = true;
+};
+
+std::optional<ParsedContiguousRequest> parse_contiguous_request(const std::string_view target) {
+    constexpr std::string_view suffix = "/contiguous";
+    const auto query_pos = target.find('?');
+    const auto path = query_pos == std::string_view::npos
+        ? target
+        : target.substr(0, query_pos);
+    if (path.size() <= suffix.size() || !path.ends_with(suffix)) {
+        return std::nullopt;
+    }
+    ParsedContiguousRequest parsed{};
+    parsed.base_target = std::string(path.substr(0, path.size() - suffix.size()));
+    if (query_pos == std::string_view::npos) {
+        return parsed;
+    }
+    auto remaining = target.substr(query_pos + 1);
+    while (!remaining.empty()) {
+        const auto amp = remaining.find('&');
+        const auto pair = amp == std::string_view::npos
+            ? remaining
+            : remaining.substr(0, amp);
+        if (pair.starts_with("offset=")) {
+            const auto value = pair.substr(7);
+            if (!value.empty()) {
+                std::uint64_t offset = 0;
+                const auto result = std::from_chars(
+                    value.data(),
+                    value.data() + value.size(),
+                    offset
+                );
+                if (result.ec != std::errc{} ||
+                    result.ptr != value.data() + value.size()) {
+                    parsed.valid = false;
+                    return parsed;
+                }
+                parsed.offset = offset;
+            }
+        }
+        if (amp == std::string_view::npos) {
+            break;
+        }
+        remaining.remove_prefix(amp + 1);
+    }
+    return parsed;
 }
 
 std::string torrent_id(const lt::torrent_handle& handle) {
@@ -351,15 +447,10 @@ struct LibtorrentStreamBridge::Impl {
         const std::uint64_t disk_capacity_bytes,
         const std::chrono::milliseconds inactivity,
         const bool use_piece_files,
-        std::shared_ptr<storage::MemoryPieceStore> memory_pieces
+        std::shared_ptr<storage::MemoryPieceStore> memory_pieces,
+        const StreamWindowTuning window_tuning
     )
-        : window{
-              critical_window_bytes,
-              critical_piece_limit,
-              playback_window_bytes,
-              readahead_for_disk_budget(disk_capacity_bytes) - playback_window_bytes,
-              metadata_tail_bytes,
-          },
+        : window(make_stream_window(disk_capacity_bytes, window_tuning)),
           disk_capacity(disk_capacity_bytes),
           memory_store(std::move(memory_pieces)),
           retained_behind(memory_store ? memory_retained_behind_bytes : retained_behind_bytes),
@@ -451,11 +542,124 @@ struct LibtorrentStreamBridge::Impl {
         };
     }
 
+    void handle_contiguous(
+        const http::HttpRequest& request,
+        const ParsedContiguousRequest& parsed,
+        const http::LoopbackServer::Writer& writer
+    ) {
+        if (!parsed.valid) {
+            const auto bad = http::build_error_response(http::ResponseStatus::bad_request);
+            static_cast<void>(writer(bad));
+            return;
+        }
+        StreamRoute route;
+        {
+            std::lock_guard lock(routes_mutex);
+            const auto found = routes.find(parsed.base_target);
+            if (found == routes.end()) {
+                const auto not_found = http::build_error_response(http::ResponseStatus::not_found);
+                static_cast<void>(writer(not_found));
+                return;
+            }
+            route = found->second;
+        }
+        const auto clamped_offset = std::min(parsed.offset, route.file_size);
+        std::uint64_t contiguous_end = clamped_offset;
+        std::uint64_t verified_file_bytes = 0;
+        const std::uint32_t piece_length = route.piece_size;
+
+        if (route.file_size > 0 && route.piece_size > 0 &&
+            route.handle.is_valid() && route.handle.in_session()) {
+            try {
+                const auto metadata = route.handle.torrent_file();
+                if (metadata && metadata->piece_length() > 0 &&
+                    route.file_size <=
+                        std::numeric_limits<std::uint64_t>::max() - route.file_offset) {
+                    const auto file_end = route.file_offset + route.file_size;
+                    const auto first_piece = route.file_offset / route.piece_size;
+                    const auto last_piece = (file_end - 1) / route.piece_size;
+                    if (last_piece < static_cast<std::uint64_t>(metadata->num_pieces())) {
+                        const auto status = route.handle.status(lt::torrent_handle::query_pieces);
+                        const auto abs_offset = route.file_offset + clamped_offset;
+                        const auto start_piece = clamped_offset < route.file_size
+                            ? (abs_offset / route.piece_size)
+                            : (last_piece + 1);
+                        bool contiguous = clamped_offset < route.file_size;
+                        bool valid_pieces = true;
+                        for (auto piece = first_piece; piece <= last_piece; ++piece) {
+                            const auto piece_number = static_cast<int>(piece);
+                            const auto index = lt::piece_index_t(piece_number);
+                            const auto ready = status.is_seeding ||
+                                (piece_number < status.pieces.size() && status.pieces[index]);
+                            if (!ready) {
+                                if (piece >= start_piece) {
+                                    contiguous = false;
+                                }
+                                continue;
+                            }
+                            const auto piece_start = piece * route.piece_size;
+                            const auto raw_piece_bytes = metadata->piece_size(index);
+                            if (raw_piece_bytes <= 0) {
+                                valid_pieces = false;
+                                break;
+                            }
+                            const auto piece_bytes = static_cast<std::uint64_t>(raw_piece_bytes);
+                            const auto piece_end = piece_start + piece_bytes;
+                            const auto overlap_start = std::max(route.file_offset, piece_start);
+                            const auto overlap_end = std::min(file_end, piece_end);
+                            if (overlap_end <= overlap_start) {
+                                continue;
+                            }
+                            verified_file_bytes += (overlap_end - overlap_start);
+                            if (piece >= start_piece && contiguous) {
+                                const auto file_piece_end = overlap_end - route.file_offset;
+                                contiguous_end = std::max(contiguous_end, file_piece_end);
+                            }
+                        }
+                        if (!valid_pieces) {
+                            contiguous_end = clamped_offset;
+                            verified_file_bytes = 0;
+                        }
+                    }
+                }
+            } catch (...) {
+                contiguous_end = clamped_offset;
+                verified_file_bytes = 0;
+            }
+        }
+
+        const std::string body =
+            "{\"offset\":" + std::to_string(clamped_offset) +
+            ",\"contiguousEnd\":" + std::to_string(contiguous_end) +
+            ",\"verifiedBytes\":" + std::to_string(verified_file_bytes) +
+            ",\"pieceLength\":" + std::to_string(piece_length) + "}";
+
+        std::string response;
+        response.reserve(256 + body.size());
+        response += "HTTP/1.1 200 OK\r\n";
+        response += "Access-Control-Allow-Origin: *\r\n";
+        response += "Cache-Control: no-store\r\n";
+        response += "Connection: close\r\n";
+        response += "Content-Type: application/json\r\n";
+        response += "Content-Length: ";
+        response += std::to_string(body.size());
+        response += "\r\n\r\n";
+        if (request.method == http::HttpMethod::get) {
+            response += body;
+        }
+        static_cast<void>(writer(response));
+    }
+
     void handle_http(
         const http::HttpRequest& request,
         const http::LoopbackServer::Writer& writer,
         const std::stop_token token
     ) {
+        if (const auto contiguous = parse_contiguous_request(request.target);
+            contiguous.has_value()) {
+            handle_contiguous(request, *contiguous, writer);
+            return;
+        }
         StreamRoute route;
         {
             std::lock_guard lock(routes_mutex);
@@ -2072,7 +2276,8 @@ LibtorrentStreamBridge::LibtorrentStreamBridge(
     const std::uint64_t disk_capacity_bytes,
     const std::chrono::milliseconds inactivity_timeout,
     const bool piece_files,
-    std::shared_ptr<storage::MemoryPieceStore> memory_store
+    std::shared_ptr<storage::MemoryPieceStore> memory_store,
+    const StreamWindowTuning window_tuning
 )
     : impl_(std::make_unique<Impl>(
           requested_port,
@@ -2080,7 +2285,8 @@ LibtorrentStreamBridge::LibtorrentStreamBridge(
           disk_capacity_bytes,
           inactivity_timeout,
           piece_files,
-          std::move(memory_store)
+          std::move(memory_store),
+          window_tuning
       )) {
 }
 

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cctype>
 #include <charconv>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -45,34 +46,347 @@ namespace {
 
 constexpr std::size_t maximum_session_state_size = 4 * 1024 * 1024;
 constexpr std::size_t maximum_resume_state_size = 16 * 1024 * 1024;
+constexpr std::size_t maximum_tuning_file_size = 64 * 1024;
 constexpr std::size_t maximum_pending_disk_reclaims = 256;
-constexpr int peer_connect_timeout_seconds = 3;
-constexpr int peer_handshake_timeout_seconds = 20;
 constexpr int peer_reconnect_floor_seconds = 4;
-constexpr int piece_request_timeout_seconds = 4;
-constexpr int request_queue_seconds = 1;
-constexpr int maximum_outstanding_requests_per_peer = 64;
 constexpr int idle_session_tick_milliseconds = 500;
 constexpr int streaming_session_tick_milliseconds = 100;
+constexpr int kib_int = 1024;
+constexpr int mib_int = 1024 * 1024;
+constexpr std::uint64_t mib_u64 = 1024ULL * 1024ULL;
 
-struct TorrentProfileSettings {
-    int connection_limit;
-    int connection_attempts_per_second;
-    int connect_boost;
+struct RuntimeTuning {
+    int connections_limit;
+    int connection_speed;
+    int torrent_connect_boost;
+    int max_out_request_queue;
+    int request_queue_time_seconds;
+    int request_timeout_seconds;
+    int peer_connect_timeout_seconds;
+    int handshake_timeout_seconds;
+    bool enable_outgoing_utp;
+    bool enable_incoming_utp;
+    int max_queued_disk_bytes;
+    int aio_threads;
+    StreamWindowTuning stream_window;
 };
 
-TorrentProfileSettings torrent_profile_settings(
-    const nuvio_engine_torrent_profile profile
-) {
+RuntimeTuning default_runtime_tuning(const nuvio_engine_torrent_profile profile) {
     switch (profile) {
     case NUVIO_ENGINE_TORRENT_PROFILE_SOFT:
-        return {35, 35, 35};
+        return {
+            80,
+            50,
+            50,
+            192,
+            2,
+            6,
+            5,
+            20,
+            true,
+            true,
+            16 * mib_int,
+            4,
+            {12 * mib_u64, 24, 48 * mib_u64, 256 * mib_u64},
+        };
     case NUVIO_ENGINE_TORRENT_PROFILE_BALANCED:
-        return {120, 120, 120};
+        return {
+            250,
+            150,
+            150,
+            384,
+            3,
+            6,
+            5,
+            25,
+            true,
+            true,
+            32 * mib_int,
+            8,
+            {24 * mib_u64, 32, 64 * mib_u64, 512 * mib_u64},
+        };
     case NUVIO_ENGINE_TORRENT_PROFILE_FAST:
-        return {200, 200, 200};
+        return {
+            450,
+            250,
+            250,
+            500,
+            3,
+            6,
+            5,
+            25,
+            true,
+            true,
+            64 * mib_int,
+            8,
+            {32 * mib_u64, 48, 96 * mib_u64, 768 * mib_u64},
+        };
     }
-    return {120, 120, 120};
+    return {
+        250,
+        150,
+        150,
+        384,
+        3,
+        6,
+        5,
+        25,
+        true,
+        true,
+        32 * mib_int,
+        8,
+        {24 * mib_u64, 32, 64 * mib_u64, 512 * mib_u64},
+    };
+}
+
+std::string_view trim_ascii(std::string_view value) {
+    while (!value.empty() &&
+           (value.front() == ' ' || value.front() == '\t' ||
+            value.front() == '\r' || value.front() == '\n')) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() &&
+           (value.back() == ' ' || value.back() == '\t' ||
+            value.back() == '\r' || value.back() == '\n')) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+std::optional<std::int64_t> parse_int64(const std::string_view raw) {
+    const auto text = trim_ascii(raw);
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    std::int64_t parsed = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
+std::optional<std::uint64_t> parse_uint64(const std::string_view raw) {
+    const auto text = trim_ascii(raw);
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    std::uint64_t parsed = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
+std::optional<bool> parse_bool_flag(const std::string_view raw) {
+    const auto text = trim_ascii(raw);
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    std::string lowered(text);
+    std::ranges::transform(lowered, lowered.begin(), [](const unsigned char character) {
+        return static_cast<char>(std::tolower(character));
+    });
+    if (lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on") {
+        return true;
+    }
+    if (lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off") {
+        return false;
+    }
+    return std::nullopt;
+}
+
+int clamp_int_range(const std::int64_t value, const int minimum, const int maximum) {
+    const auto clamped = std::clamp<std::int64_t>(
+        value,
+        static_cast<std::int64_t>(minimum),
+        static_cast<std::int64_t>(maximum)
+    );
+    return static_cast<int>(clamped);
+}
+
+void apply_tuning_entry(
+    RuntimeTuning& tuning,
+    const std::string_view key,
+    const std::string_view value
+) {
+    if (key == "connections_limit") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.connections_limit = clamp_int_range(*parsed, 80, 600);
+        }
+    } else if (key == "connection_speed") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.connection_speed = clamp_int_range(*parsed, 40, 300);
+        }
+    } else if (key == "torrent_connect_boost") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.torrent_connect_boost = clamp_int_range(*parsed, 40, 300);
+        }
+    } else if (key == "max_out_request_queue") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.max_out_request_queue = clamp_int_range(*parsed, 192, 500);
+        }
+    } else if (key == "request_queue_time_seconds") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.request_queue_time_seconds = clamp_int_range(*parsed, 2, 5);
+        }
+    } else if (key == "request_timeout_seconds") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.request_timeout_seconds = clamp_int_range(*parsed, 6, 15);
+        }
+    } else if (key == "peer_connect_timeout_seconds") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.peer_connect_timeout_seconds = clamp_int_range(*parsed, 3, 10);
+        }
+    } else if (key == "handshake_timeout_seconds") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.handshake_timeout_seconds = clamp_int_range(*parsed, 15, 30);
+        }
+    } else if (key == "enable_outgoing_utp") {
+        if (const auto parsed = parse_bool_flag(value)) {
+            tuning.enable_outgoing_utp = *parsed;
+        }
+    } else if (key == "enable_incoming_utp") {
+        if (const auto parsed = parse_bool_flag(value)) {
+            tuning.enable_incoming_utp = *parsed;
+        }
+    } else if (key == "max_queued_disk_bytes") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.max_queued_disk_bytes = clamp_int_range(*parsed, 16 * mib_int, 128 * mib_int);
+        }
+    } else if (key == "aio_threads") {
+        if (const auto parsed = parse_int64(value)) {
+            tuning.aio_threads = clamp_int_range(*parsed, 4, 12);
+        }
+    } else if (key == "critical_window_bytes") {
+        if (const auto parsed = parse_uint64(value)) {
+            tuning.stream_window.critical_window_bytes = std::clamp(
+                *parsed,
+                12 * mib_u64,
+                64 * mib_u64
+            );
+        }
+    } else if (key == "critical_piece_limit") {
+        if (const auto parsed = parse_uint64(value)) {
+            tuning.stream_window.critical_piece_limit = static_cast<std::uint32_t>(
+                std::clamp<std::uint64_t>(*parsed, 16, 64)
+            );
+        }
+    } else if (key == "playback_window_bytes") {
+        if (const auto parsed = parse_uint64(value)) {
+            tuning.stream_window.playback_window_bytes = std::clamp(
+                *parsed,
+                48 * mib_u64,
+                160 * mib_u64
+            );
+        }
+    } else if (key == "readahead_max_bytes") {
+        if (const auto parsed = parse_uint64(value)) {
+            tuning.stream_window.readahead_max_bytes = std::clamp(
+                *parsed,
+                128 * mib_u64,
+                1024 * mib_u64
+            );
+        }
+    }
+}
+
+void apply_env_tuning(RuntimeTuning& tuning) {
+    const auto apply_env_kv = [&](const char* env_name, const std::string_view key) {
+        if (const char* raw = std::getenv(env_name); raw != nullptr && raw[0] != '\0') {
+            apply_tuning_entry(tuning, key, raw);
+        }
+    };
+    const auto apply_env_mib = [&](const char* env_name, const std::string_view key) {
+        if (const char* raw = std::getenv(env_name); raw != nullptr && raw[0] != '\0') {
+            if (const auto parsed = parse_uint64(raw)) {
+                const auto bytes = *parsed <= std::numeric_limits<std::uint64_t>::max() / mib_u64
+                    ? (*parsed * mib_u64)
+                    : std::numeric_limits<std::uint64_t>::max();
+                apply_tuning_entry(tuning, key, std::to_string(bytes));
+            }
+        }
+    };
+
+    if (const char* raw_utp = std::getenv("NUVIO_ENGINE_ENABLE_UTP");
+        raw_utp != nullptr && raw_utp[0] != '\0') {
+        apply_tuning_entry(tuning, "enable_outgoing_utp", raw_utp);
+        apply_tuning_entry(tuning, "enable_incoming_utp", raw_utp);
+    }
+
+    apply_env_kv("NUVIO_ENGINE_CONNECTIONS_LIMIT", "connections_limit");
+    apply_env_kv("NUVIO_ENGINE_CONNECTION_SPEED", "connection_speed");
+    apply_env_kv("NUVIO_ENGINE_TORRENT_CONNECT_BOOST", "torrent_connect_boost");
+    apply_env_kv("NUVIO_ENGINE_MAX_OUT_REQUEST_QUEUE", "max_out_request_queue");
+    apply_env_kv("NUVIO_ENGINE_REQUEST_QUEUE_TIME_SECONDS", "request_queue_time_seconds");
+    apply_env_kv("NUVIO_ENGINE_REQUEST_TIMEOUT_S", "request_timeout_seconds");
+    apply_env_kv("NUVIO_ENGINE_REQUEST_TIMEOUT_SECONDS", "request_timeout_seconds");
+    apply_env_kv("NUVIO_ENGINE_PEER_CONNECT_TIMEOUT_SECONDS", "peer_connect_timeout_seconds");
+    apply_env_kv("NUVIO_ENGINE_HANDSHAKE_TIMEOUT_SECONDS", "handshake_timeout_seconds");
+    apply_env_kv("NUVIO_ENGINE_ENABLE_OUTGOING_UTP", "enable_outgoing_utp");
+    apply_env_kv("NUVIO_ENGINE_ENABLE_INCOMING_UTP", "enable_incoming_utp");
+    apply_env_mib("NUVIO_ENGINE_MAX_QUEUED_DISK_MIB", "max_queued_disk_bytes");
+    apply_env_kv("NUVIO_ENGINE_MAX_QUEUED_DISK_BYTES", "max_queued_disk_bytes");
+    apply_env_kv("NUVIO_ENGINE_AIO_THREADS", "aio_threads");
+    apply_env_mib("NUVIO_ENGINE_CRITICAL_MIB", "critical_window_bytes");
+    apply_env_kv("NUVIO_ENGINE_CRITICAL_WINDOW_BYTES", "critical_window_bytes");
+    apply_env_kv("NUVIO_ENGINE_CRITICAL_PIECE_LIMIT", "critical_piece_limit");
+    apply_env_mib("NUVIO_ENGINE_PLAYBACK_MIB", "playback_window_bytes");
+    apply_env_kv("NUVIO_ENGINE_PLAYBACK_WINDOW_BYTES", "playback_window_bytes");
+    apply_env_mib("NUVIO_ENGINE_MAX_READAHEAD_MIB", "readahead_max_bytes");
+    apply_env_kv("NUVIO_ENGINE_READAHEAD_MAX_BYTES", "readahead_max_bytes");
+}
+
+void apply_sidecar_tuning(RuntimeTuning& tuning, const std::string& state_directory) {
+    if (state_directory.empty()) {
+        return;
+    }
+    try {
+        const auto contents = storage::read_bounded_file(
+            std::filesystem::path(state_directory) / "nuvio-tuning.conf",
+            maximum_tuning_file_size
+        );
+        if (!contents.has_value() || contents->empty()) {
+            return;
+        }
+        std::string_view text(contents->data(), contents->size());
+        if (text.size() >= 3 &&
+            static_cast<unsigned char>(text[0]) == 0xEF &&
+            static_cast<unsigned char>(text[1]) == 0xBB &&
+            static_cast<unsigned char>(text[2]) == 0xBF) {
+            text.remove_prefix(3);
+        }
+        while (!text.empty()) {
+            const auto newline = text.find('\n');
+            const auto raw_line = newline == std::string_view::npos
+                ? text
+                : text.substr(0, newline);
+            const auto line = trim_ascii(raw_line);
+            if (!line.empty() && line.front() != '#') {
+                const auto equals = line.find('=');
+                if (equals != std::string_view::npos) {
+                    const auto key = trim_ascii(line.substr(0, equals));
+                    const auto value = trim_ascii(line.substr(equals + 1));
+                    if (!key.empty() && !value.empty()) {
+                        apply_tuning_entry(tuning, key, value);
+                    }
+                }
+            }
+            if (newline == std::string_view::npos) {
+                break;
+            }
+            text.remove_prefix(newline + 1);
+        }
+    } catch (...) {
+    }
+}
+
+RuntimeTuning load_runtime_tuning(const ProtocolBackendConfig& config) {
+    auto tuning = default_runtime_tuning(config.torrent_profile);
+    apply_env_tuning(tuning);
+    apply_sidecar_tuning(tuning, config.state_directory);
+    return tuning;
 }
 
 enum class MetadataSource {
@@ -105,9 +419,11 @@ int bounded_rate(const std::uint64_t value) {
     ));
 }
 
-lt::settings_pack make_settings(const ProtocolBackendConfig& config) {
+lt::settings_pack make_settings(
+    const ProtocolBackendConfig& config,
+    const RuntimeTuning& tuning
+) {
     lt::settings_pack settings;
-    const auto profile = torrent_profile_settings(config.torrent_profile);
     settings.set_str(lt::settings_pack::user_agent, "Nuvio Engine/0.1.7");
     settings.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:0,[::]:0");
     settings.set_bool(lt::settings_pack::enable_dht, true);
@@ -117,22 +433,65 @@ lt::settings_pack make_settings(const ProtocolBackendConfig& config) {
     settings.set_bool(lt::settings_pack::announce_to_all_tiers, true);
     settings.set_bool(lt::settings_pack::announce_to_all_trackers, true);
     settings.set_bool(lt::settings_pack::close_redundant_connections, false);
-    settings.set_int(lt::settings_pack::connections_limit, profile.connection_limit);
-    settings.set_int(lt::settings_pack::peer_connect_timeout, peer_connect_timeout_seconds);
-    settings.set_int(lt::settings_pack::handshake_timeout, peer_handshake_timeout_seconds);
-    settings.set_int(lt::settings_pack::min_reconnect_time, peer_reconnect_floor_seconds);
+    settings.set_int(lt::settings_pack::connections_limit, tuning.connections_limit);
     settings.set_int(
-        lt::settings_pack::connection_speed,
-        profile.connection_attempts_per_second
+        lt::settings_pack::peer_connect_timeout,
+        tuning.peer_connect_timeout_seconds
     );
-    settings.set_int(lt::settings_pack::torrent_connect_boost, profile.connect_boost);
-    settings.set_int(lt::settings_pack::request_timeout, piece_request_timeout_seconds);
-    settings.set_int(lt::settings_pack::request_queue_time, request_queue_seconds);
+    settings.set_int(
+        lt::settings_pack::handshake_timeout,
+        tuning.handshake_timeout_seconds
+    );
+    settings.set_int(lt::settings_pack::min_reconnect_time, peer_reconnect_floor_seconds);
+    settings.set_int(lt::settings_pack::connection_speed, tuning.connection_speed);
+    settings.set_int(
+        lt::settings_pack::torrent_connect_boost,
+        tuning.torrent_connect_boost
+    );
+    settings.set_int(
+        lt::settings_pack::request_timeout,
+        tuning.request_timeout_seconds
+    );
+    settings.set_int(
+        lt::settings_pack::request_queue_time,
+        tuning.request_queue_time_seconds
+    );
     settings.set_int(lt::settings_pack::tick_interval, idle_session_tick_milliseconds);
-    settings.set_bool(lt::settings_pack::enable_outgoing_utp, false);
+    settings.set_bool(lt::settings_pack::enable_outgoing_utp, tuning.enable_outgoing_utp);
+    settings.set_bool(lt::settings_pack::enable_incoming_utp, tuning.enable_incoming_utp);
+    settings.set_int(
+        lt::settings_pack::mixed_mode_algorithm,
+        lt::settings_pack::prefer_tcp
+    );
+    settings.set_bool(lt::settings_pack::utp_dynamic_sock_buf, true);
+    settings.set_int(lt::settings_pack::utp_target_delay, 100);
+    settings.set_int(lt::settings_pack::utp_gain_factor, 3000);
+    settings.set_int(lt::settings_pack::recv_socket_buffer_size, 4 * mib_int);
+    settings.set_int(lt::settings_pack::send_socket_buffer_size, 2 * mib_int);
+    settings.set_int(lt::settings_pack::send_buffer_watermark, 2 * mib_int);
+    settings.set_int(lt::settings_pack::send_buffer_low_watermark, 512 * kib_int);
+    settings.set_int(lt::settings_pack::send_buffer_watermark_factor, 150);
+    settings.set_int(lt::settings_pack::download_rate_limit, 0);
+    settings.set_bool(lt::settings_pack::strict_end_game_mode, false);
+    settings.set_int(lt::settings_pack::active_downloads, 8);
+    settings.set_int(lt::settings_pack::active_limit, 16);
+    settings.set_int(lt::settings_pack::max_peerlist_size, 4000);
+    settings.set_int(
+        lt::settings_pack::in_enc_policy,
+        lt::settings_pack::pe_enabled
+    );
+    settings.set_int(
+        lt::settings_pack::out_enc_policy,
+        lt::settings_pack::pe_enabled
+    );
+    settings.set_int(
+        lt::settings_pack::max_queued_disk_bytes,
+        tuning.max_queued_disk_bytes
+    );
+    settings.set_int(lt::settings_pack::aio_threads, tuning.aio_threads);
     settings.set_int(
         lt::settings_pack::max_out_request_queue,
-        maximum_outstanding_requests_per_peer
+        tuning.max_out_request_queue
     );
     settings.set_int(lt::settings_pack::whole_pieces_threshold, 0);
     if (!config.tls_ca_bundle_path.empty()) {
@@ -204,10 +563,12 @@ struct SessionBootstrap {
     std::string diagnostic;
     std::shared_ptr<storage::MemoryPieceStore> memory_store{};
     bool piece_files = false;
+    RuntimeTuning tuning{};
 };
 
 SessionBootstrap make_session_bootstrap(const ProtocolBackendConfig& config) {
-    SessionBootstrap bootstrap{lt::session_params(make_settings(config)), {}};
+    const auto tuning = load_runtime_tuning(config);
+    SessionBootstrap bootstrap{lt::session_params(make_settings(config, tuning)), {}, {}, false, tuning};
     if (config.storage_mode == NUVIO_ENGINE_STORAGE_MEMORY) {
         bootstrap.memory_store = std::make_shared<storage::MemoryPieceStore>();
         bootstrap.params.disk_io_constructor = memory_disk_io_constructor(bootstrap.memory_store);
@@ -887,7 +1248,8 @@ private:
             memory_store_ ? config.memory_storage_capacity_bytes : config.disk_cache_capacity_bytes,
             std::chrono::milliseconds(config.stream_inactivity_timeout_milliseconds),
             piece_files_,
-            memory_store_
+            memory_store_,
+            bootstrap.tuning.stream_window
         );
     }
 
