@@ -463,7 +463,6 @@ lt::settings_pack make_settings(
         lt::settings_pack::mixed_mode_algorithm,
         lt::settings_pack::prefer_tcp
     );
-    settings.set_bool(lt::settings_pack::utp_dynamic_sock_buf, true);
     settings.set_int(lt::settings_pack::utp_target_delay, 100);
     settings.set_int(lt::settings_pack::utp_gain_factor, 3000);
     settings.set_int(lt::settings_pack::recv_socket_buffer_size, 4 * mib_int);
